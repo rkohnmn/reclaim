@@ -24,7 +24,8 @@ uint64_t compute_directory_size(const std::filesystem::path& dir,
                                 size_t& files_visited,
                                 size_t& dirs_visited,
                                 size_t& skipped,
-                                const std::atomic<bool>* cancel_flag) {
+                                const std::atomic<bool>* cancel_flag,
+                                const std::vector<std::string>& exclusions) {
     uint64_t total = 0;
     std::error_code ec;
     std::filesystem::recursive_directory_iterator it(
@@ -44,6 +45,11 @@ uint64_t compute_directory_size(const std::filesystem::path& dir,
             continue;
         }
         if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) break;
+        if (is_excluded_path(it->path(), exclusions)) {
+            std::error_code excl_ec;
+            if (it->is_directory(excl_ec)) it.disable_recursion_pending();
+            continue;
+        }
         std::error_code st_ec;
         if (it->is_symlink(st_ec)) {
             it.disable_recursion_pending();
@@ -102,7 +108,7 @@ uint64_t walk_recursive(const std::filesystem::path& current,
             if (matched.has_value() && !is_protected_system_path(p)) {
                 const uint64_t sub_size = compute_directory_size(
                     p, report.total_files_visited, report.total_dirs_visited,
-                    report.skipped_entries, opts.cancel_flag);
+                    report.skipped_entries, opts.cancel_flag, opts.exclusions);
                 dir_total += sub_size;
                 report.total_reclaimable_bytes += sub_size;
                 report.items.push_back(ScannedItem{

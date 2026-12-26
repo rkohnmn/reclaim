@@ -4,6 +4,7 @@
 #include "reclaim/sha256.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <ctime>
 #include <fstream>
@@ -131,6 +132,33 @@ std::string unescape_field(const std::string& s) {
     return out;
 }
 
+bool is_safe_batch_id(const std::string& id) {
+    if (id.empty() || id.size() > 128) return false;
+    for (unsigned char c : id) {
+        if (!(std::isalnum(c) || c == '_' || c == '-')) return false;
+    }
+    return true;
+}
+
+bool is_safe_stored_relative_path(const std::string& rel) {
+    if (rel.empty() || rel.size() > 512) return false;
+    if (rel.find("..") != std::string::npos) return false;
+    if (rel.find('/') != std::string::npos || rel.find('\\') != std::string::npos) return false;
+    const std::filesystem::path p(rel);
+    return !p.is_absolute() && p.filename() == p;
+}
+
+bool parse_u64_strict(const std::string& text, uint64_t& out) {
+    if (text.empty()) return false;
+    try {
+        size_t idx = 0;
+        out = std::stoull(text, &idx);
+        return idx == text.size();
+    } catch (...) {
+        return false;
+    }
+}
+
 std::vector<std::string> split_tabs(const std::string& line) {
     std::vector<std::string> parts;
     size_t start = 0;
@@ -209,14 +237,25 @@ Result<QuarantineBatch> QuarantineVault::load_manifest(const std::filesystem::pa
         if (cols[0] == "BATCH_ID") batch.batch_id = cols[1];
         else if (cols[0] == "CREATED") batch.created_iso8601 = cols[1];
         else if (cols[0] == "REASON") batch.reason = cols[1];
-        else if (cols[0] == "TOTAL_BYTES") batch.total_bytes = std::stoull(cols[1]);
+        else if (cols[0] == "TOTAL_BYTES") {
+            if (!parse_u64_strict(cols[1], batch.total_bytes)) {
+                return Error{ErrorCode::CorruptManifest, "Invalid TOTAL_BYTES in manifest: " + file.string()};
+            }
+        }
         else if (cols[0] == "RESTORED") batch.restored = (cols[1] == "1");
         else if (cols[0] == "ENTRY" && cols.size() >= 6) {
+            uint64_t entry_size = 0;
+            if (!parse_u64_strict(cols[3], entry_size)) {
+                return Error{ErrorCode::CorruptManifest, "Invalid ENTRY size in manifest: " + file.string()};
+            }
+            if (!is_safe_stored_relative_path(cols[2])) {
+                return Error{ErrorCode::CorruptManifest, "Unsafe stored path in manifest: " + file.string()};
+            }
             const bool entry_restored = (cols.size() >= 7) ? (cols[6] == "1") : batch.restored;
             batch.entries.push_back(QuarantineEntry{
                 cols[1],
                 cols[2],
-                std::stoull(cols[3]),
+                entry_size,
                 cols[4],
                 cols[5] == "1",
                 entry_restored
@@ -226,6 +265,9 @@ Result<QuarantineBatch> QuarantineVault::load_manifest(const std::filesystem::pa
 
     if (batch.batch_id.empty()) {
         return Error{ErrorCode::CorruptManifest, "Manifest missing BATCH_ID: " + file.string()};
+    }
+    if (!is_safe_batch_id(batch.batch_id)) {
+        return Error{ErrorCode::CorruptManifest, "Unsafe BATCH_ID in manifest: " + file.string()};
     }
     return batch;
 }
@@ -328,6 +370,9 @@ Result<std::vector<QuarantineBatch>> QuarantineVault::list_batches() const {
 }
 
 Result<RestoreResult> QuarantineVault::restore_entry(const std::string& batch_id, size_t entry_index) {
+    if (!is_safe_batch_id(batch_id)) {
+        return Error{ErrorCode::InvalidArgument, "Invalid batch id"};
+    }
     const auto manifest_path = manifests_dir() / (batch_id + ".manifest");
     auto loaded = load_manifest(manifest_path);
     if (!loaded) return loaded.error();
@@ -342,8 +387,18 @@ Result<RestoreResult> QuarantineVault::restore_entry(const std::string& batch_id
         return Error{ErrorCode::InvalidArgument, "Entry is already restored: " + entry.original_path};
     }
 
+    if (!is_safe_stored_relative_path(entry.stored_relative_path)) {
+        return Error{ErrorCode::CorruptManifest, "Unsafe stored path in batch " + batch_id};
+    }
     const auto src = payload_dir(batch_id) / entry.stored_relative_path;
     const std::filesystem::path dst(entry.original_path);
+
+    if (!is_subpath_of(src, payload_dir(batch_id))) {
+        return Error{ErrorCode::CorruptManifest, "Quarantined payload escaped the vault: " + src.string()};
+    }
+    if (is_protected_system_path(dst)) {
+        return Error{ErrorCode::ProtectedPath, "Refusing to restore onto protected path: " + dst.string()};
+    }
 
     std::error_code ec;
     if (!std::filesystem::exists(src, ec)) {
@@ -375,6 +430,9 @@ Result<RestoreResult> QuarantineVault::restore_entry(const std::string& batch_id
 }
 
 Result<RestoreResult> QuarantineVault::restore_batch(const std::string& batch_id) {
+    if (!is_safe_batch_id(batch_id)) {
+        return Error{ErrorCode::InvalidArgument, "Invalid batch id"};
+    }
     const auto manifest_path = manifests_dir() / (batch_id + ".manifest");
     auto loaded = load_manifest(manifest_path);
     if (!loaded) return loaded.error();
@@ -387,8 +445,24 @@ Result<RestoreResult> QuarantineVault::restore_batch(const std::string& batch_id
     for (auto& entry : batch.entries) {
         if (entry.restored) continue;
 
+        if (!is_safe_stored_relative_path(entry.stored_relative_path)) {
+            ++res.items_failed;
+            res.warnings.push_back("Unsafe stored path skipped: " + entry.stored_relative_path);
+            continue;
+        }
         const auto src = batch_payload / entry.stored_relative_path;
         const std::filesystem::path dst(entry.original_path);
+
+        if (!is_subpath_of(src, batch_payload)) {
+            ++res.items_failed;
+            res.warnings.push_back("Quarantined payload escaped the vault: " + src.string());
+            continue;
+        }
+        if (is_protected_system_path(dst)) {
+            ++res.items_failed;
+            res.warnings.push_back("Refusing to restore onto protected path: " + dst.string());
+            continue;
+        }
 
         std::error_code ec;
         if (!std::filesystem::exists(src, ec)) {
@@ -429,6 +503,9 @@ Result<RestoreResult> QuarantineVault::restore_batch(const std::string& batch_id
 }
 
 Result<uint64_t> QuarantineVault::purge_batch(const std::string& batch_id) {
+    if (!is_safe_batch_id(batch_id)) {
+        return Error{ErrorCode::InvalidArgument, "Invalid batch id"};
+    }
     const auto manifest_path = manifests_dir() / (batch_id + ".manifest");
     auto loaded = load_manifest(manifest_path);
     if (!loaded) return loaded.error();

@@ -278,14 +278,9 @@ std::optional<CleanupRule> match_cleanup_rule(const std::filesystem::path& path,
     const std::string name_lower = to_lower_ascii(path.filename().string());
     std::string full_lower = to_lower_ascii(path.lexically_normal().generic_string());
     std::replace(full_lower.begin(), full_lower.end(), '\\', '/');
-    const std::string ext_lower = is_directory ? std::string{} : to_lower_ascii(path.extension().string());
 
-    for (const auto& rule : rules) {
-        if (!is_directory && size_bytes < rule.min_size_bytes) {
-            continue;
-        }
-
-        if (is_directory) {
+    if (is_directory) {
+        for (const auto& rule : rules) {
             for (const auto& dir_match : rule.dir_name_matches) {
                 if (name_lower == dir_match) return rule;
             }
@@ -295,15 +290,27 @@ std::optional<CleanupRule> match_cleanup_rule(const std::filesystem::path& path,
                     return rule;
                 }
             }
-        } else {
-            if (!ext_lower.empty()) {
-                for (const auto& ext : rule.extensions) {
-                    if (ext_lower == ext) return rule;
-                }
+        }
+        return std::nullopt;
+    }
+
+    // Match against the full filename so compound suffixes such as ".gguf.part"
+    // and ".safetensors.tmp" work. Prefer the longest matching suffix so a
+    // specific AI leftover wins over a generic ".tmp" rule.
+    const CleanupRule* best = nullptr;
+    size_t best_len = 0;
+    for (const auto& rule : rules) {
+        if (size_bytes < rule.min_size_bytes) continue;
+        for (const auto& ext : rule.extensions) {
+            if (ext.empty() || name_lower.size() < ext.size()) continue;
+            if (name_lower.compare(name_lower.size() - ext.size(), ext.size(), ext) == 0 &&
+                ext.size() > best_len) {
+                best = &rule;
+                best_len = ext.size();
             }
         }
     }
-
+    if (best) return *best;
     return std::nullopt;
 }
 

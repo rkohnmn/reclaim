@@ -30,10 +30,36 @@ Result<void> write_text_file_atomic(const std::filesystem::path& target,
         }
     }
 
+    // POSIX rename replaces an existing destination; Windows rename does not.
+    // Move the current file aside first so config/manifest/report rewrites succeed
+    // on every platform, then restore the backup if the replacement rename fails.
+    std::error_code exists_ec;
+    const bool dest_exists = std::filesystem::exists(target, exists_ec) && !exists_ec;
+    std::filesystem::path backup_path;
+    if (dest_exists) {
+        backup_path = target.string() + ".reclaim_bak";
+        std::error_code bak_ec;
+        std::filesystem::remove(backup_path, bak_ec);
+        std::filesystem::rename(target, backup_path, bak_ec);
+        if (bak_ec) {
+            std::filesystem::remove(tmp_path, ec);
+            return Error{ErrorCode::IoFailure, "Atomic replace failed for: " + target.string()};
+        }
+    }
+
     std::filesystem::rename(tmp_path, target, ec);
     if (ec) {
-        std::filesystem::remove(tmp_path, ec);
+        if (dest_exists) {
+            std::error_code restore_ec;
+            std::filesystem::rename(backup_path, target, restore_ec);
+        }
+        std::error_code cleanup_ec;
+        std::filesystem::remove(tmp_path, cleanup_ec);
         return Error{ErrorCode::IoFailure, "Atomic rename failed for: " + target.string()};
+    }
+    if (dest_exists) {
+        std::error_code bak_ec;
+        std::filesystem::remove(backup_path, bak_ec);
     }
     return {};
 }
