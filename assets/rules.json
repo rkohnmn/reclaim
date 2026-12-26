@@ -55,7 +55,7 @@
       "description": "Large cached model weights and temporary inference blobs from Hugging Face Hub, Ollama, LM Studio, and ComfyUI.",
       "category": "DeveloperArtifacts",
       "safety": "Review",
-      "dir_name_matches": ["huggingface", "hub", "torch_extensions", "triton", "whisper"],
+      "dir_name_matches": ["huggingface", "torch_extensions", "triton"],
       "path_substrings": ["/.cache/huggingface/hub", "/.ollama/models/blobs", "/.cache/lm-studio", "/comfyui/temp"],
       "extensions": [".gguf.part", ".safetensors.tmp"],
       "min_size_bytes": 0,

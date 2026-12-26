@@ -197,13 +197,28 @@ bool is_protected_system_path(const std::filesystem::path& path) {
         if (norm == p) return true;
     }
 
-    static constexpr std::array<const char*, 6> kProtectedPrefixes = {
+    // Prefix blocks cover descendants of critical OS trees. C:/Windows itself is
+    // exact-only so C:/Windows/Temp can still be cleaned. C:/ProgramData stays
+    // exact-only so vendor caches under ProgramData remain eligible.
+    static constexpr std::array<const char*, 18> kProtectedPrefixes = {
         "c:/windows/system32/",
         "c:/windows/syswow64/",
         "c:/windows/winsxs/",
+        "c:/program files/",
+        "c:/program files (x86)/",
+        "c:/recovery/",
         "c:/boot/",
         "c:/efi/",
-        "/etc/"
+        "/etc/",
+        "/usr/",
+        "/bin/",
+        "/sbin/",
+        "/lib/",
+        "/lib64/",
+        "/boot/",
+        "/dev/",
+        "/proc/",
+        "/sys/"
     };
     for (const char* prefix : kProtectedPrefixes) {
         if (norm.rfind(prefix, 0) == 0) return true;

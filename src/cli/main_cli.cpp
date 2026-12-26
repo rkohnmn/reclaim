@@ -14,6 +14,42 @@
 
 namespace {
 
+bool parse_u64_arg(const char* text, uint64_t& out) {
+    if (!text || !*text) return false;
+    try {
+        size_t idx = 0;
+        const std::string s(text);
+        out = std::stoull(s, &idx);
+        return idx == s.size();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parse_int_arg(const char* text, int& out) {
+    if (!text || !*text) return false;
+    try {
+        size_t idx = 0;
+        const std::string s(text);
+        out = std::stoi(s, &idx);
+        return idx == s.size();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parse_double_arg(const char* text, double& out) {
+    if (!text || !*text) return false;
+    try {
+        size_t idx = 0;
+        const std::string s(text);
+        out = std::stod(s, &idx);
+        return idx == s.size();
+    } catch (...) {
+        return false;
+    }
+}
+
 void print_usage() {
     std::cout
         << "Reclaim CLI v1.1.0 — Fast, Zero-Telemetry Storage Analyzer & Quarantine Cleaner\n\n"
@@ -141,16 +177,16 @@ int cmd_clean(int argc, char** argv) {
 
     bool apply = false;
     bool include_review = false;
-    for (int i = 3; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--apply") apply = true;
-        else if (arg == "--include-review") include_review = true;
-    }
-
     reclaim::ScanOptions opts;
     opts.root_path = argv[2];
     opts.rules = std::move(rules_res.value());
     opts.build_tree = false;
+    for (int i = 3; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--apply") apply = true;
+        else if (arg == "--include-review") include_review = true;
+        else if (arg == "--exclude" && i + 1 < argc) opts.exclusions.push_back(argv[++i]);
+    }
 
     reclaim::StorageScanner scanner;
     auto scanned = scanner.scan(opts);
@@ -198,7 +234,12 @@ int cmd_dupes(int argc, char** argv) {
     std::string json_out;
     for (int i = 3; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--min-bytes" && i + 1 < argc) opts.min_file_size_bytes = std::stoull(argv[++i]);
+        if (arg == "--min-bytes" && i + 1 < argc) {
+            if (!parse_u64_arg(argv[++i], opts.min_file_size_bytes)) {
+                std::cerr << "Error: --min-bytes requires a non-negative integer.\n";
+                return 2;
+            }
+        }
         else if (arg == "--json" && i + 1 < argc) json_out = argv[++i];
     }
 
@@ -242,8 +283,18 @@ int cmd_treemap(int argc, char** argv) {
     double w = 1000.0, h = 600.0;
     for (int i = 3; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--width" && i + 1 < argc) w = std::stod(argv[++i]);
-        else if (arg == "--height" && i + 1 < argc) h = std::stod(argv[++i]);
+        if (arg == "--width" && i + 1 < argc) {
+            if (!parse_double_arg(argv[++i], w) || w <= 0.0) {
+                std::cerr << "Error: --width requires a positive number.\n";
+                return 2;
+            }
+        }
+        else if (arg == "--height" && i + 1 < argc) {
+            if (!parse_double_arg(argv[++i], h) || h <= 0.0) {
+                std::cerr << "Error: --height requires a positive number.\n";
+                return 2;
+            }
+        }
     }
 
     reclaim::ScanOptions opts;
@@ -329,8 +380,12 @@ int cmd_vault(int argc, char** argv) {
         return 0;
     }
     if (sub == "restore-file" && argc >= 5) {
-        const size_t idx = std::stoull(argv[4]);
-        auto r = vault.restore_entry(argv[3], idx);
+        uint64_t idx = 0;
+        if (!parse_u64_arg(argv[4], idx)) {
+            std::cerr << "Error: restore-file requires a numeric entry index.\n";
+            return 2;
+        }
+        auto r = vault.restore_entry(argv[3], static_cast<size_t>(idx));
         if (!r) { std::cerr << r.error().message << "\n"; return 1; }
         std::cout << "Restored entry #" << idx << " from " << argv[3]
                   << " (" << reclaim::format_bytes(r.value().bytes_restored) << ").\n";
@@ -348,7 +403,12 @@ int cmd_vault(int argc, char** argv) {
         bool apply = false;
         for (int i = 3; i < argc; ++i) {
             std::string arg = argv[i];
-            if (arg == "--days" && i + 1 < argc) days = std::stoi(argv[++i]);
+            if (arg == "--days" && i + 1 < argc) {
+                if (!parse_int_arg(argv[++i], days)) {
+                    std::cerr << "Error: --days requires an integer.\n";
+                    return 2;
+                }
+            }
             else if (arg == "--apply") apply = true;
         }
         auto p = vault.purge_expired_batches(days, !apply);

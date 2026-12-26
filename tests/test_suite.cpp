@@ -64,8 +64,13 @@ RECLAIM_TEST(ProtectedSystemPathsAreHardBlocked) {
     EXPECT_TRUE(reclaim::is_protected_system_path("C:\\Windows\\WinSxS\\amd64_test"));
     EXPECT_TRUE(reclaim::is_protected_system_path("/"));
     EXPECT_TRUE(reclaim::is_protected_system_path("/etc/passwd"));
+    EXPECT_TRUE(reclaim::is_protected_system_path("/usr/bin/ls"));
+    EXPECT_TRUE(reclaim::is_protected_system_path("C:/Program Files/App/cache.tmp"));
+    EXPECT_TRUE(reclaim::is_protected_system_path("C:/Program Files (x86)/App/cache.tmp"));
     EXPECT_FALSE(reclaim::is_protected_system_path("C:/Users/Alice/AppData/Local/Temp/scratch.tmp"));
+    EXPECT_FALSE(reclaim::is_protected_system_path("C:/Windows/Temp/scratch.tmp"));
     EXPECT_FALSE(reclaim::is_protected_system_path("/tmp/reclaim_user_cache/foo.tmp"));
+    EXPECT_FALSE(reclaim::is_protected_system_path("/home/alice/.cache/foo.tmp"));
 }
 
 RECLAIM_TEST(ScannerDetectsBloatCategoriesAndRespectsExclusions) {
@@ -88,6 +93,12 @@ RECLAIM_TEST(ScannerDetectsBloatCategoriesAndRespectsExclusions) {
     const auto& r = res.value();
     EXPECT_EQ(r.items.size(), static_cast<size_t>(4));
     EXPECT_EQ(r.total_reclaimable_bytes, static_cast<uint64_t>(4096 + 8192 + 2048 + 1500));
+
+    // Exclusions must also apply inside a matched cache directory.
+    write_file(tmp.path() / "Games/DXCache/keep_me/nested.bin", std::string(4096, 'Z'));
+    auto excluded = scanner.scan(opts);
+    EXPECT_TRUE(excluded.ok());
+    EXPECT_EQ(excluded.value().total_reclaimable_bytes, static_cast<uint64_t>(4096 + 8192 + 2048 + 1500));
     EXPECT_TRUE(r.categories.size() >= 3);
     EXPECT_TRUE(r.root_tree.size_bytes >= r.total_reclaimable_bytes);
 }
@@ -257,6 +268,44 @@ RECLAIM_TEST(JsonParserValidAndMalformedInputs) {
     EXPECT_FALSE(reclaim::parse_json("{unquoted: 1}").ok());
     EXPECT_FALSE(reclaim::parse_json("[1, 2,]").ok());
     EXPECT_FALSE(reclaim::parse_json("\"unterminated").ok());
+}
+
+RECLAIM_TEST(CompoundExtensionsAndCorruptManifestAreHandled) {
+    auto rules = reclaim::default_cleanup_rules();
+    auto gguf = reclaim::match_cleanup_rule("/tmp/models/weights.gguf.part", false, 8192, rules);
+    EXPECT_TRUE(gguf.has_value());
+    EXPECT_EQ(gguf->id, std::string("ai_model_caches"));
+
+    auto partial = reclaim::match_cleanup_rule("/tmp/models/x.safetensors.tmp", false, 8192, rules);
+    EXPECT_TRUE(partial.has_value());
+    EXPECT_EQ(partial->id, std::string("ai_model_caches"));
+    EXPECT_TRUE(partial->safety == reclaim::SafetyLevel::Review);
+
+    TempDir tmp("manifest_corrupt");
+    const fs::path vault_dir = tmp.path() / "vault";
+    fs::create_directories(vault_dir / "manifests");
+    {
+        std::ofstream out(vault_dir / "manifests" / "batch_bad.manifest");
+        out << "RECLAIM_MANIFEST_V2\nBATCH_ID\tbatch_bad\nTOTAL_BYTES\tnot_a_number\n";
+    }
+    reclaim::QuarantineVault vault(vault_dir);
+    auto listed = vault.list_batches();
+    EXPECT_TRUE(listed.ok());
+    EXPECT_EQ(listed.value().size(), static_cast<size_t>(0));
+
+    auto bad_id = vault.purge_batch("../../victim");
+    EXPECT_FALSE(bad_id.ok());
+}
+
+RECLAIM_TEST(AtomicWriteReplacesExistingFile) {
+    TempDir tmp("atomic");
+    const fs::path target = tmp.path() / "reclaim.cfg";
+    EXPECT_TRUE(reclaim::write_text_file_atomic(target, "first").ok());
+    EXPECT_TRUE(reclaim::write_text_file_atomic(target, "second").ok());
+    std::ifstream in(target);
+    std::string body;
+    std::getline(in, body);
+    EXPECT_EQ(body, std::string("second"));
 }
 
 RECLAIM_TEST(ExternalRulesJsonRoundTripAndAiCacheMatch) {
